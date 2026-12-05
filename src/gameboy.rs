@@ -2,12 +2,11 @@ use crate::{
     cartridge::Cartridge,
     joypad::{Button, Joypad},
     mbc::mbc_trait::MemoryBankController,
-    ppu::{self, Ppu, Tile, Tilemap},
+    ppu::{Frame, Ppu, Tile, Tilemap},
     sm83::SM83,
 };
 
 pub struct Bus {
-    vram: [u8; 0x2000],
     wram: [[u8; 0x1000]; 8],
     wram_bank_current: usize,
     mbc: Box<dyn MemoryBankController>,
@@ -22,7 +21,6 @@ pub struct Bus {
 impl Bus {
     pub fn new(mbc: Box<dyn MemoryBankController>) -> Self {
         Self {
-            vram: [0; 0x2000],
             wram: [[0; 0x1000]; 8],
             wram_bank_current: 1,
             mbc,
@@ -64,7 +62,7 @@ impl Bus {
         match addr {
             0x0000..=0x3FFF => self.mbc.read(addr),
             0x4000..=0x7FFF => self.mbc.read(addr),
-            0x8000..=0x9FFF => self.vram[(addr - 0x8000) as usize],
+            0x8000..=0x9FFF => self.ppu.vram[(addr - 0x8000) as usize],
             0xA000..=0xBFFF => self.mbc.read(addr),
             0xC000..=0xCFFF => self.wram[0][(addr - 0xC000) as usize],
             0xD000..=0xDFFF => self.wram[self.wram_bank_current][(addr - 0xD000) as usize], //todo!("cgb: WRAM bank 1-7 (switchable)"),
@@ -87,7 +85,7 @@ impl Bus {
         match addr {
             0x0000..=0x3FFF => self.mbc.read(addr),
             0x4000..=0x7FFF => self.mbc.read(addr),
-            0x8000..=0x9FFF => self.vram[(addr - 0x8000) as usize],
+            0x8000..=0x9FFF => self.ppu.vram[(addr - 0x8000) as usize],
             0xA000..=0xBFFF => self.mbc.read(addr),
             0xC000..=0xCFFF => self.wram[0][(addr - 0xC000) as usize],
             0xD000..=0xDFFF => self.wram[self.wram_bank_current][(addr - 0xD000) as usize], //todo!("cgb: WRAM bank 1-7 (switchable)"),
@@ -110,7 +108,7 @@ impl Bus {
         match addr {
             0x0000..=0x3FFF => self.mbc.write(addr, value),
             0x4000..=0x7FFF => self.mbc.write(addr, value),
-            0x8000..=0x9FFF => self.vram[(addr - 0x8000) as usize] = value,
+            0x8000..=0x9FFF => self.ppu.vram[(addr - 0x8000) as usize] = value,
             0xA000..=0xBFFF => self.mbc.write(addr, value),
             0xC000..=0xCFFF => self.wram[0][(addr - 0xC000) as usize] = value,
             0xD000..=0xDFFF => self.wram[self.wram_bank_current][(addr - 0xD000) as usize] = value, //todo!("cgb: WRAM bank 1-7 (switchable)")
@@ -177,6 +175,7 @@ impl TryFrom<u8> for Interrupt {
 pub struct GameBoy {
     pub cpu: SM83,
     pub bus: Bus,
+    pub vblank: bool,
 }
 
 impl GameBoy {
@@ -185,19 +184,24 @@ impl GameBoy {
         GameBoy {
             cpu: SM83::new(),
             bus: Bus::new(mbc),
+            vblank: false,
         }
     }
 
     pub fn get_vram(&self) -> &[u8; 8192] {
-        &self.bus.vram
+        &self.bus.ppu.vram
+    }
+
+    pub fn get_frame(&self) -> &Frame {
+        &self.bus.ppu.frame
     }
 
     pub fn get_tile(&self, index: usize) -> Tile {
-        Ppu::get_tile(&self.bus.vram, index)
+        Ppu::get_tile(&self.bus.ppu.vram, index)
     }
 
-    pub fn get_tilemaps(&self) -> (Tilemap, Tilemap) {
-        Ppu::get_tilemaps(&self.bus.vram)
+    pub fn get_tilemaps(&self) -> (Tilemap<'_>, Tilemap<'_>) {
+        Ppu::get_tilemaps(&self.bus.ppu)
     }
 
     //desactivate screen and serial control for mooneye test
@@ -211,6 +215,9 @@ impl GameBoy {
 
     pub fn step(&mut self) {
         let interrupt_requests = self.bus.ppu.take_interrupts();
+        if interrupt_requests & Interrupt::Vblank.flag() != 0 {
+            self.vblank = true;
+        }
         if self.bus.joypad.take_interrupt() {
             self.bus.set_interrupt(Interrupt::Joypad);
         }
@@ -227,6 +234,17 @@ impl GameBoy {
     pub fn run_n_cycles(&mut self, cycles: usize) {
         for _ in 0..cycles {
             self.step();
+        }
+    }
+
+    pub fn run_until_vblank(&mut self) {
+        loop {
+            self.step();
+            if self.vblank {
+                self.vblank = false;
+                break;
+            }
+            // self.button_unpress_all();
         }
     }
 

@@ -1,5 +1,95 @@
 use crate::gameboy::Interrupt;
-use std::fmt::Write;
+use std::{collections::VecDeque, fmt::Write};
+
+#[derive(Debug)]
+struct Pixel {
+    color: u8, //index into the palette
+    palette: u8,
+    sprite_priority: u8, //oam index
+    background_priority: bool,
+}
+
+impl Pixel {
+    fn rgb16(r: f32, g: f32, b: f32) -> u16 {
+        assert!(r >= 0.0 && r <= 1.0);
+        assert!(g >= 0.0 && g <= 1.0);
+        assert!(b >= 0.0 && b <= 1.0);
+        const HIGH: f32 = 0b11111 as f32;
+        let r = (HIGH * r) as u16;
+        let g = (HIGH * g) as u16;
+        let b = (HIGH * b) as u16;
+        r << 10 | g << 5 | b
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    First,
+    Second,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FetcherState {
+    GetTile,
+    GetTileDataLow,
+    GetTileDataHigh,
+    Sleep,
+    Push,
+}
+
+impl FetcherState {
+    fn next_state(&self) -> FetcherState {
+        match self {
+            GetTile => GetTileDataLow,
+            GetTileDataLow => GetTileDataHigh,
+            GetTileDataHigh => Sleep,
+            Sleep => Push,
+            Push => GetTile,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Fetcher {
+    background_fifo: VecDeque<Pixel>,
+    step: Step,
+    state: FetcherState,
+    // current_tile: Tile,
+    current_tile: u8,
+    data_low: u8,
+    data_high: u8,
+    x: u8,
+    y: u8,
+}
+
+use self::{FetcherState::*, Step::*};
+impl Fetcher {
+    fn new() -> Fetcher {
+        Fetcher {
+            background_fifo: VecDeque::new(),
+            state: GetTile,
+            // current_tile: Tile::new(&[0; Tile::BYTE_SIZE]),
+            current_tile: 0xFF,
+            step: First,
+            x: 0,
+            y: 0,
+            data_low: 0,
+            data_high: 0,
+        }
+    }
+
+    fn push_step(&mut self) {
+        let pixels = Tile::decode_row(self.data_low, self.data_high);
+        for pixel in pixels {
+            self.background_fifo.push_back(Pixel {
+                color: pixel,
+                palette: 0,
+                sprite_priority: 0,
+                background_priority: false,
+            });
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PpuMode {
@@ -42,10 +132,13 @@ pub struct Ppu {
     wx: u8, //window x
 
     //ppu internal
+    vblank: bool,
     stat_line: bool, //used for interrupt trigger, act like the stat of the previous cycle, (it's high if any stat is true, and becomes low when all stat are false)
     interrupts: u8,
     mode: PpuMode,
-    frame: Frame,
+    pub frame: Frame,
+    fetcher: Fetcher,
+    pub vram: [u8; 0x2000],
     pub oam: [u8; Ppu::OAM_SIZE],
     pub dma: Dma,
 }
@@ -54,13 +147,13 @@ impl Ppu {
     const OAM_SIZE: usize = 160;
     pub fn new() -> Ppu {
         Ppu {
-            lx: 0,   //line x
-            ly: 0,   //line y
-            lyc: 0,  //line y compare
-            scx: 0,  //Background viewport x (scrolling)
-            scy: 0,  //Background viewport y (scrolling)
-            lcdc: 0, //LCD Control
-            stat: 0, //Status
+            lx: 0,      //line x
+            ly: 0,      //line y
+            lyc: 0,     //line y compare
+            scx: 0,     //Background viewport x (scrolling)
+            scy: 0,     //Background viewport y (scrolling)
+            lcdc: 0x91, //LCD Control
+            stat: 0,    //Status
             //GameBoy (non-color) palette
             bgp: 0,  //backgroud palette
             obp0: 0, //object palette 0
@@ -74,14 +167,35 @@ impl Ppu {
             wy: 0, //window y
             wx: 0, //window x
             //Internal
+            vblank: false,
             stat_line: false,
             interrupts: 0,
             mode: PpuMode::OamScan,
+            fetcher: Fetcher::new(),
             frame: Frame::new(),
+            vram: [0; 0x2000],
             oam: [0; Ppu::OAM_SIZE],
             dma: Dma::new(),
         }
     }
+
+    const LCDC_FLAG_ENABLED: u8 = 1 << 7;
+    const LCDC_FLAG_WINDOW_TILEMAP_AREA: u8 = 1 << 6;
+    const LCDC_FLAG_WINDOW_ENABLED: u8 = 1 << 5;
+    const LCDC_FLAG_BACKGROUND_WINDOW_TILE_DATA_AREA: u8 = 1 << 4;
+    const LCDC_FLAG_BACKGROUND_TILEMAP_AREA: u8 = 1 << 3;
+    const LCDC_FLAG_OBJECT_SIZE: u8 = 1 << 2;
+    const LCDC_FLAG_OBJECT_ENABLED: u8 = 1 << 1;
+    const LCDC_FLAG_BACKGROUND_WINDOW_PRIORITY: u8 = 1 << 0;
+
+    // fn get_background_tilemap_index(&self) -> Tilemap<'_> {
+    //     let (t1, t2) = self.get_tilemaps();
+    //     if self.lcdc & Ppu::LCDC_FLAG_BACKGROUND_TILEMAP_AREA == 0 {
+    //         t1
+    //     } else {
+    //         t2
+    //     }
+    // }
 
     pub fn read_reg(&self, addr: u16) -> u8 {
         0x9F;
@@ -173,6 +287,7 @@ impl Ppu {
     const SCAN_LINE_H: u16 = 456;
     const SCAN_LINE_V: u8 = 153;
     const VERTICAL_BLANK_BEGIN: u8 = 144;
+    const OAM_SCAN_DURATION: u16 = 80;
 
     pub fn cycle_m(&mut self) {
         self.cycle_t();
@@ -186,14 +301,43 @@ impl Ppu {
         self.update_stat();
     }
 
+    fn bgp_index(&self, index: u8) -> u16 {
+        let color_value = self.bgp >> (index * 2) & 0b11;
+        match color_value {
+            0 => Pixel::rgb16(1.0, 1.0, 1.0),
+            1 => Pixel::rgb16(0.3, 0.3, 0.3),
+            2 => Pixel::rgb16(0.2, 0.2, 0.2),
+            3 => Pixel::rgb16(0.0, 0.0, 0.0),
+            _ => unreachable!(),
+        }
+    }
+
+    const DRAW_DELAY: u8 = 30 * 2;
+
+    fn draw_screen(&mut self) {
+        if !self.fetcher.background_fifo.is_empty() {
+            let pixel = self.fetcher.background_fifo.pop_front().unwrap();
+            // let col = match pixel.color {
+            //     0 => 0,
+            //     1 => 84,
+            //     2 => 168,
+            //     3 => 255,
+            //     _ => unreachable!(),
+            // } as f32 / 255.0;
+            let rgb_color = self.bgp_index(pixel.color);
+            self.frame
+                .set_pixels(self.fetcher.x as usize, self.fetcher.y as usize, rgb_color);
+            self.fetcher.x += 1;
+        }
+    }
+
     pub fn cycle_t(&mut self) {
         if self.ly == Ppu::VERTICAL_BLANK_BEGIN && self.lx == 0 {
             self.interrupts |= Interrupt::Vblank.flag();
         }
 
         if self.ly < Ppu::VERTICAL_BLANK_BEGIN {
-            const OAM_SCAN_DURATION: u16 = 80;
-            if self.lx < OAM_SCAN_DURATION {
+            if self.lx < Ppu::OAM_SCAN_DURATION {
                 self.set_mode(PpuMode::OamScan);
             } else if self.lx < 172 {
                 self.set_mode(PpuMode::DrawPixels);
@@ -204,7 +348,74 @@ impl Ppu {
             self.set_mode(PpuMode::VerticalBlank);
         }
 
-        if self.lx < Ppu::SCAN_LINE_H {
+        if self.mode == PpuMode::DrawPixels {
+            self.fetcher.y = self.ly;
+            if self.fetcher.step == Step::First {
+                self.fetcher.step = Step::Second
+            } else if self.fetcher.step == Step::Second {
+                match &self.fetcher.state {
+                    GetTile => {
+                        let tile_x = ((self.scx / 8) + (self.fetcher.x / 8)) & 0x1F; //between 0 and 31
+                        let tile_y = self.ly.wrapping_add(self.scy) & 255; //between 0 and 255
+
+                        // println!("{tile_x:?} {tile_y:?}");
+                        let area = TileMapArea::from_lcdc(self.lcdc);
+                        self.fetcher.current_tile = self.tilemap_get_tile_index(
+                            area,
+                            tile_x as usize,
+                            (tile_y as usize) / 8,
+                        );
+                        self.fetcher.state = GetTileDataLow;
+                        self.fetcher.step = First;
+                    }
+                    GetTileDataLow => {
+                        let tile_row = self.ly.wrapping_add(self.scy) % 8;
+                        let mode = TileDataMode::from_lcdc(self.lcdc);
+                        let (low, _) =
+                            self.get_tile_data(mode, self.fetcher.current_tile, tile_row);
+                        self.fetcher.data_low = low;
+                        self.fetcher.state = GetTileDataHigh;
+                        self.fetcher.step = First;
+                    }
+                    GetTileDataHigh => {
+                        let tile_row = self.ly.wrapping_add(self.scy) % 8;
+                        let mode = TileDataMode::from_lcdc(self.lcdc);
+                        let (_, high) =
+                            self.get_tile_data(mode, self.fetcher.current_tile, tile_row);
+                        self.fetcher.data_high = high;
+                        // self.fetcher.push_step();
+                        self.fetcher.state = Sleep;
+                        self.fetcher.step = First;
+                    }
+                    Sleep => {
+                        self.fetcher.state = Push;
+                        self.fetcher.step = First;
+                        //Do nothing, this will change in 2 dot
+                    }
+                    Push => {
+                        if self.fetcher.background_fifo.is_empty() {
+                            self.fetcher.push_step();
+                            self.fetcher.state = GetTile;
+                            self.fetcher.step = First;
+                            self.fetcher.data_high = 0;
+                            self.fetcher.data_low = 0;
+                        }
+                    }
+                }
+                // self.fetcher.state = self.fetcher.state.next_state();
+                if self.fetcher.state != Push {
+                    self.fetcher.step = Step::First;
+                }
+            }
+            self.draw_screen();
+            if self.fetcher.x == 160 {
+                self.fetcher.x = 0;
+                self.fetcher.y = (self.fetcher.y + 1) % 144;
+                self.set_mode(PpuMode::HorizontalBlank);
+            }
+        }
+
+        if self.lx < (Ppu::SCAN_LINE_H + 1) {
             self.lx += 1;
         } else {
             self.lx = 0;
@@ -240,7 +451,7 @@ impl Ppu {
     }
 
     pub fn get_tile(vram: &[u8], index: usize) -> Tile {
-        let index = Ppu::index_mode_8800(index) - 0x8000;
+        let index = Ppu::index_mode_8800(index) - Ppu::VRAM_INDEX;
         let data = &vram[index..index + Tile::BYTE_SIZE];
         let raw_byte = data
             .try_into()
@@ -250,20 +461,55 @@ impl Ppu {
 
     const VRAM_INDEX: usize = 0x8000;
 
+    const TILEDATA_LEN: usize = 0x1800;
+    const TILEDATA_RANGE: std::ops::RangeInclusive<usize> =
+        (0x8000 - Ppu::VRAM_INDEX)..=(0x97FF - Ppu::VRAM_INDEX);
+
+    pub fn get_tiledata(&self) -> &[u8; Ppu::TILEDATA_LEN] {
+        (&self.vram[Ppu::TILEDATA_RANGE])
+            .try_into()
+            .expect("VRAM should contain tiledata bytes size")
+    }
+
+    const TILEMAP_LEN: usize = 0x400;
     const TILEMAP1_RANGE: std::ops::RangeInclusive<usize> =
         (0x9800 - Ppu::VRAM_INDEX)..=(0x9BFF - Ppu::VRAM_INDEX);
     const TILEMAP2_RANGE: std::ops::RangeInclusive<usize> =
         (0x9C00 - Ppu::VRAM_INDEX)..=(0x9FFF - Ppu::VRAM_INDEX);
 
-    pub fn get_tilemaps(vram: &[u8]) -> (Tilemap, Tilemap) {
-        let t1_data = &vram[Ppu::TILEMAP1_RANGE];
-        let t1_slice = t1_data.try_into().unwrap();
-        let t1 = Tilemap::new(vram, t1_slice);
+    pub fn get_tilemaps(&self) -> (Tilemap<'_>, Tilemap<'_>) {
+        let t1_data = (&self.vram[Ppu::TILEMAP1_RANGE]).try_into().unwrap();
+        let t1 = Tilemap::new(self.get_tiledata(), t1_data);
 
-        let t2_data = &vram[Ppu::TILEMAP2_RANGE];
-        let t2 = Tilemap::new(vram, t2_data.try_into().unwrap());
+        let t2_data = (&self.vram[Ppu::TILEMAP2_RANGE]).try_into().unwrap();
+        let t2 = Tilemap::new(self.get_tiledata(), t2_data);
 
         (t1, t2)
+    }
+
+    fn tilemap_get_tile_index(&self, area: TileMapArea, x: usize, y: usize) -> u8 {
+        const TILEMAP_X: usize = 32;
+        const TILEMAP_Y: usize = 32;
+        assert!(x < TILEMAP_X && y < TILEMAP_Y, "Tilemap is only 32x32");
+        let area = match area {
+            TileMapArea::Address9800_9BFF => 0x9800,
+            TileMapArea::Address9C00_9FFF => 0x9C00,
+        } - Ppu::VRAM_INDEX;
+        self.vram[area + (y * TILEMAP_X + x)]
+    }
+
+    fn get_tile_data(&self, mode: TileDataMode, tile_index: u8, row: u8) -> (u8, u8) {
+        assert!(row < 8, "a tile is only 8 row");
+        const TILE_BYTE: usize = 16;
+        let tile_address: usize = match mode {
+            TileDataMode::Unsigned8000 => 0x8000 + (tile_index as usize) * TILE_BYTE,
+            TileDataMode::Signed8800 => {
+                (0x9000isize + (tile_index as i8 as isize) * (TILE_BYTE as isize)) as usize
+            }
+        } - Ppu::VRAM_INDEX;
+        let tile_row_address = tile_address + (row as usize) * 2;
+        let bytes = &self.vram[tile_row_address..];
+        (bytes[0], bytes[1])
     }
 
     pub fn get_object(&self, index: usize) -> Object {
@@ -274,6 +520,37 @@ impl Ppu {
             x_position: self.oam[index + 1],
             tile_index: self.oam[index + 2],
             attributes: self.oam[index + 3],
+        }
+    }
+}
+
+enum TileMapArea {
+    Address9800_9BFF,
+    Address9C00_9FFF,
+}
+
+impl TileMapArea {
+    pub fn from_lcdc(lcdc: u8) -> TileMapArea {
+        if lcdc & Ppu::LCDC_FLAG_BACKGROUND_TILEMAP_AREA == 0 {
+            TileMapArea::Address9800_9BFF
+        } else {
+            TileMapArea::Address9C00_9FFF
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TileDataMode {
+    Unsigned8000, // LCDC.4 = 1
+    Signed8800,   // LCDC.4 = 0
+}
+
+impl TileDataMode {
+    pub fn from_lcdc(lcdc: u8) -> TileDataMode {
+        if lcdc & Ppu::LCDC_FLAG_BACKGROUND_WINDOW_TILE_DATA_AREA == 0 {
+            TileDataMode::Signed8800
+        } else {
+            TileDataMode::Unsigned8000
         }
     }
 }
@@ -358,6 +635,7 @@ impl Object {
     }
 }
 
+#[derive(Debug)]
 pub struct Frame {
     pixels: [u16; Frame::SIZE_X * Frame::SIZE_Y],
 }
@@ -409,6 +687,21 @@ impl Tile {
     const PIXEL_SIZE_Y: usize = 8;
     const PIXEL_COUNT: usize = Tile::PIXEL_SIZE_X * Tile::PIXEL_SIZE_Y;
 
+    fn decode_row(low: u8, high: u8) -> [u8; 8] {
+        let mut pixels = [0u8; 8];
+        let mut byte_0 = low;
+        let mut byte_1 = high;
+        byte_0 = byte_0.reverse_bits();
+        byte_1 = byte_1.reverse_bits();
+        for shift in 0..8 {
+            let palette_index = ((byte_1 & 1) << 1) | (byte_0 & 1);
+            pixels[shift] = palette_index;
+            byte_0 >>= 1;
+            byte_1 >>= 1;
+        }
+        pixels
+    }
+
     fn decode(raw: &[u8; Tile::BYTE_SIZE]) -> [u8; 64] {
         let mut pixels = [0u8; 64];
         for i in 0..Tile::BYTE_SIZE / 2 {
@@ -454,28 +747,91 @@ impl std::fmt::Display for Tile {
     }
 }
 
-pub struct Tilemap {
-    data: [u8; 1024],
-    tiles: [Tile; 32 * 32],
+// struct TileData<'a> {
+//     tile_data: &'a [u8; Ppu::TILEDATA_LEN],
+// }
+
+// impl TileData<'_> {
+//     const BYTE_LENGTH: usize = 0x1800;
+
+//     fn get_tile_raw_index(&self, index: usize) -> Tile {
+//         assert!(
+//             index < 384,
+//             "Only 384 addressable Tile in this vram tile data"
+//         );
+//         let index = index * Tile::BYTE_SIZE;
+//         let tile = &self.tile_data[index..index + Tile::BYTE_SIZE]
+//             .try_into()
+//             .expect("Tile should be 16 bytes");
+//         Tile::new(tile)
+//     }
+
+//     fn get_tile(&self, index: u8) -> (Tile, Tile) {
+//         let addressing_8000 = index as usize;
+//         const TILE_OFFSET_8800: isize = (0x800 / Tile::BYTE_SIZE) as isize;
+//         let addressing_8800 = (TILE_OFFSET_8800 + index as i8 as isize) as usize;
+//         (
+//             self.get_tile_raw_index(addressing_8000),
+//             self.get_tile_raw_index(addressing_8800),
+//         )
+//     }
+
+//     fn get_tile(&self, index: u8) -> (Tile, Tile) {
+//         let addressing_8000 = index as usize;
+//         const TILE_OFFSET_8800: isize = (0x800 / Tile::BYTE_SIZE) as isize;
+//         let addressing_8800 = (TILE_OFFSET_8800 + index as i8 as isize) as usize;
+//         (
+//             self.get_tile_raw_index(addressing_8000),
+//             self.get_tile_raw_index(addressing_8800),
+//         )
+//     }
+
+//There is two way to address/index the tile data:
+//mode 8000: index from the beginning(0x8000) of the tile data with a u8 (index from 8000-8FFF)
+//mode 8800: index from 0x9000 of the tile data with a signed i8 (index from 8800-8FFF)
+//return the result of (mode 8000, mode 8800)
+//     fn get_data(&self, index: u8) -> (u8, u8) {
+//         let addressing_8000 = index as usize;
+//         const TILE_OFFSET_8800: isize = (0x800 / Tile::BYTE_SIZE) as isize;
+//         let addressing_8800 = TILE_OFFSET_8800 + index as i8 as isize;
+//         const TEST: i8 = -127i8;
+//         (self.get_t, self.get_tile_raw_index(index))
+//     }
+// }
+
+pub struct Tilemap<'a> {
+    tile_data: &'a [u8; Ppu::TILEDATA_LEN], //contain the actual pixel value of each pixels
+    tile_map: &'a [u8; Ppu::TILEMAP_LEN],   //32*32 map of index into tile data
 }
 
-impl Tilemap {
-    pub fn new(vram: &[u8], data: &[u8; 1024]) -> Tilemap {
-        let tiles = data.map(|tile_index| Ppu::get_tile(vram, tile_index as usize));
+impl<'a> Tilemap<'a> {
+    const X: usize = 32;
+    const Y: usize = 32;
+    pub fn new(tile_data: &'a [u8; Ppu::TILEDATA_LEN], tile_map: &'a [u8; 1024]) -> Tilemap<'a> {
         Tilemap {
-            data: data.clone(),
-            tiles,
+            tile_data,
+            tile_map,
         }
+    }
+
+    pub fn get_tile_index(&self, x: u8, y: u8) -> u8 {
+        self.tile_map[(y as usize) * Tilemap::X + (x as usize)]
+    }
+
+    pub fn get_tile(&self, x: u8, y: u8) -> Tile {
+        let tile_index = self.get_tile_index(x, y);
+        Ppu::get_tile(self.tile_data, tile_index as usize)
     }
 }
 
-impl std::fmt::Display for Tilemap {
+impl std::fmt::Display for Tilemap<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = String::new();
         for map_y in 0..32 {
             for tile_y in 0..8 {
                 for map_x in 0..32 {
-                    let current = &self.tiles[map_y * 32 + map_x];
+                    // let current = self.tile_map[map_y * 32 + map_x];
+                    let current = self.get_tile(map_x, map_y);
                     for tile_x in 0..8 {
                         let pixel = current.pixels[tile_y * 8 + tile_x];
                         let c = match pixel & 0b11 {
@@ -486,7 +842,7 @@ impl std::fmt::Display for Tilemap {
                             _ => unreachable!(),
                         };
                         s.push(c);
-                        s.push(' ');
+                        s.push(c);
                     }
                 }
                 s.push('\n');
@@ -495,6 +851,21 @@ impl std::fmt::Display for Tilemap {
 
         f.write_str(&s)
     }
+}
+
+pub fn frame_linear_color() -> Frame {
+    let mut frame = Frame::new();
+    for y in 0..Frame::SIZE_Y {
+        for x in 0..Frame::SIZE_X {
+            let r = x as f32 / Frame::SIZE_X as f32;
+            let g = y as f32 / Frame::SIZE_Y as f32;
+            let b = f32::sqrt(x as f32 * y as f32)
+                / f32::sqrt(Frame::SIZE_X as f32 * Frame::SIZE_Y as f32);
+            let rgb = Pixel::rgb16(r, g, b);
+            frame.set_pixels(x, y, rgb);
+        }
+    }
+    frame
 }
 
 #[cfg(test)]
@@ -531,31 +902,5 @@ pub mod tests {
             ppu.cycle_t();
         }
         assert!(ppu.stat_read() & Ppu::STAT_FLAG_LYC != 0);
-    }
-
-    fn rgb16(r: f32, g: f32, b: f32) -> u16 {
-        assert!(r >= 0.0 && r <= 1.0);
-        assert!(g >= 0.0 && g <= 1.0);
-        assert!(b >= 0.0 && b <= 1.0);
-        const HIGH: f32 = 0b11111 as f32;
-        let r = (HIGH * r) as u16;
-        let g = (HIGH * g) as u16;
-        let b = (HIGH * b) as u16;
-        r << 10 | g << 5 | b
-    }
-
-    pub fn frame_linear_color() -> Frame {
-        let mut frame = Frame::new();
-        for y in 0..Frame::SIZE_Y {
-            for x in 0..Frame::SIZE_X {
-                let r = x as f32 / Frame::SIZE_X as f32;
-                let g = y as f32 / Frame::SIZE_Y as f32;
-                let b = f32::sqrt(x as f32 * y as f32)
-                    / f32::sqrt(Frame::SIZE_X as f32 * Frame::SIZE_Y as f32);
-                let rgb = rgb16(r, g, b);
-                frame.set_pixels(x, y, rgb);
-            }
-        }
-        frame
     }
 }
