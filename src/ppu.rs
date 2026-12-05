@@ -336,16 +336,14 @@ impl Ppu {
             self.interrupts |= Interrupt::Vblank.flag();
         }
 
-        if self.ly < Ppu::VERTICAL_BLANK_BEGIN {
-            if self.lx < Ppu::OAM_SCAN_DURATION {
-                self.set_mode(PpuMode::OamScan);
-            } else if self.lx < 172 {
-                self.set_mode(PpuMode::DrawPixels);
-            } else {
-                self.set_mode(PpuMode::HorizontalBlank);
-            }
-        } else {
-            self.set_mode(PpuMode::VerticalBlank);
+        if self.mode == PpuMode::OamScan && self.lx >= Ppu::OAM_SCAN_DURATION {
+            //Begin Drawing pixels, so we reset fetcher states
+            self.mode = PpuMode::DrawPixels;
+            self.fetcher.x = 0;
+            self.fetcher.data_low = 0;
+            self.fetcher.data_high = 0;
+            self.fetcher.state = FetcherState::GetTileDataLow;
+            self.fetcher.step = Step::First;
         }
 
         if self.mode == PpuMode::DrawPixels {
@@ -415,7 +413,7 @@ impl Ppu {
             }
         }
 
-        if self.lx < (Ppu::SCAN_LINE_H + 1) {
+        if self.lx < (Ppu::SCAN_LINE_H) {
             self.lx += 1;
         } else {
             self.lx = 0;
@@ -423,6 +421,11 @@ impl Ppu {
 
         if self.lx == 0 {
             self.set_ly(self.ly + 1);
+            self.mode = PpuMode::OamScan;
+        }
+
+        if !(self.ly < 144) {
+            self.mode = PpuMode::VerticalBlank;
         }
 
         if self.ly == 153 && self.lx == 4 {
